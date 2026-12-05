@@ -120,7 +120,6 @@ def _verify_chirality(mol, coords, symbols, edges, debug=False):
         # Magic, inferring chirality from coordinates and BondDir. DO NOT CHANGE.
         Chem.SanitizeMol(mol)
         Chem.AssignChiralTypesFromBondDirs(mol)
-        Chem.AssignStereochemistry(mol, force=True)
 
         # Second loop to reset any wedge/dash bond to be starting from the chiral center)
         for i in chiral_center_ids:
@@ -135,8 +134,7 @@ def _verify_chirality(mol, coords, symbols, edges, debug=False):
                     mol.RemoveBond(i, j)
                     mol.AddBond(i, j, Chem.BondType.SINGLE)
                     mol.GetBondBetweenAtoms(i, j).SetBondDir(Chem.BondDir.BEGINDASH)
-            Chem.AssignChiralTypesFromBondDirs(mol)
-            Chem.AssignStereochemistry(mol, force=True)
+        Chem.AssignChiralTypesFromBondDirs(mol)
 
         # reset chiral tags for non-carbon atom
         for atom in mol.GetAtoms():
