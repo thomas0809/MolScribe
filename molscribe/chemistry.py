@@ -1,4 +1,5 @@
 import copy
+import re
 import traceback
 import numpy as np
 import multiprocessing
@@ -11,7 +12,8 @@ rdkit.RDLogger.DisableLog('rdApp.*')
 
 from SmilesPE.pretokenizer import atomwise_tokenizer
 
-from .constants import RGROUP_SYMBOLS, ABBREVIATIONS, VALENCES, FORMULA_REGEX
+from .constants import RGROUP_SYMBOLS, ABBREVIATIONS, ABBREVIATIONS_BY_ATTACH, UPPERCASE_ABBREVIATIONS, VALENCES, \
+    FORMULA_REGEX, METALS, LIGAND_SMILES, ORGANIC_SET, is_rgroup
 
 
 def is_valid_mol(s, format_='atomtok'):
@@ -118,7 +120,6 @@ def _verify_chirality(mol, coords, symbols, edges, debug=False):
         # Magic, inferring chirality from coordinates and BondDir. DO NOT CHANGE.
         Chem.SanitizeMol(mol)
         Chem.AssignChiralTypesFromBondDirs(mol)
-        Chem.AssignStereochemistry(mol, force=True)
 
         # Second loop to reset any wedge/dash bond to be starting from the chiral center)
         for i in chiral_center_ids:
@@ -133,8 +134,7 @@ def _verify_chirality(mol, coords, symbols, edges, debug=False):
                     mol.RemoveBond(i, j)
                     mol.AddBond(i, j, Chem.BondType.SINGLE)
                     mol.GetBondBetweenAtoms(i, j).SetBondDir(Chem.BondDir.BEGINDASH)
-            Chem.AssignChiralTypesFromBondDirs(mol)
-            Chem.AssignStereochemistry(mol, force=True)
+        Chem.AssignChiralTypesFromBondDirs(mol)
 
         # reset chiral tags for non-carbon atom
         for atom in mol.GetAtoms():
@@ -183,9 +183,15 @@ def _parse_formula(formula: str):
     Example: "C2H4O" -> [('C', 2), ('H', 4), ('O', 1)]
     """
     tokens = FORMULA_REGEX.findall(formula)
-    # if ''.join(tokens) != formula:
-    #     tokens = FORMULA_REGEX_BACKUP.findall(formula)
-    return _parse_tokens(tokens)
+    # "NR2", "CR3", "PR2": a small digit right after R inside a formula is a count of identical R groups, not the
+    # number of an R group (R1, R2 ... are numbered only when they stand alone or start the label)
+    fixed = []
+    for k, tok in enumerate(tokens):
+        if k > 0 and re.fullmatch(r"R[23]", tok):
+            fixed += ["R", tok[1:]]
+        else:
+            fixed.append(tok)
+    return _parse_tokens(fixed)
 
 
 def _expand_carbon(elements: list):
@@ -228,6 +234,9 @@ def _expand_carbon(elements: list):
     return expanded
 
 
+HYDROGEN_ISOTOPES = {'D': '[2H]', 'T': '[3H]'}
+
+
 def _expand_abbreviation(abbrev):
     """
     Expand abbreviation into its SMILES; also converts [Rn] to [n*]
@@ -235,11 +244,20 @@ def _expand_abbreviation(abbrev):
     """
     if abbrev in ABBREVIATIONS:
         return ABBREVIATIONS[abbrev].smiles
-    if abbrev in RGROUP_SYMBOLS or (abbrev[0] == 'R' and abbrev[1:].isdigit()):
-        if abbrev[1:].isdigit():
+    if abbrev in HYDROGEN_ISOTOPES:
+        return HYDROGEN_ISOTOPES[abbrev]
+    if is_rgroup(abbrev):
+        if abbrev[0] == 'R' and abbrev[1:].isdigit():
             return f'[{abbrev[1:]}*]'
         return '*'
     return f'[{abbrev}]'
+
+
+def _rgroup_atom(symbol):
+    atom = Chem.Atom("*")
+    if symbol[0] == 'R' and symbol[1:].isdigit():
+        atom.SetIsotope(int(symbol[1:]))
+    return atom
 
 
 def _get_bond_symb(bond_num):
@@ -354,14 +372,52 @@ def _condensed_formula_list_to_smiles(formula_list, start_bond, end_bond=None, d
     return dfs('', start_bond, cur_idx, add_idx)
 
 
+N_ALKYL_REGEX = re.compile(r'^(?:n-?)?C(\d+)H(\d+)$')
+
+
+def _lookup_abbreviation(symbol, n_attach=None):
+    """SMILES of a known abbreviation (exact, all-caps variant, or linear alkyl CnH2n+1), else None.
+    With n_attach given, an entry for that bond count is preferred over the default (1-bond) entry.
+    The decoder sometimes writes a capital I as a lowercase l ("OTlPS" for OTIPS): such a label is not in the table
+    and used to be parsed as a formula, Tl=P#S. If the l -> I spelling is a known abbreviation, that one is used;
+    the formula of the original label ("CH2Cl") is untouched."""
+    smiles = _lookup_abbreviation_exact(symbol, n_attach)
+    if smiles is None and 'l' in symbol:
+        fixed = symbol.replace('l', 'I')
+        if fixed in ABBREVIATIONS or fixed in UPPERCASE_ABBREVIATIONS:
+            smiles = _lookup_abbreviation_exact(fixed, n_attach)
+    return smiles
+
+
+def _lookup_abbreviation_exact(symbol, n_attach=None):
+    if symbol.isupper() and symbol not in ABBREVIATIONS and symbol in UPPERCASE_ABBREVIATIONS:
+        symbol = UPPERCASE_ABBREVIATIONS[symbol]
+    if n_attach is not None and (symbol, n_attach) in ABBREVIATIONS_BY_ATTACH:
+        return ABBREVIATIONS_BY_ATTACH[(symbol, n_attach)].smiles
+    if symbol in ABBREVIATIONS:
+        return ABBREVIATIONS[symbol].smiles
+    match = N_ALKYL_REGEX.match(symbol)
+    if match:
+        n, h = int(match.group(1)), int(match.group(2))
+        if 1 <= n <= 30 and h == 2 * n + 1:
+            return '[CH3]' if n == 1 else '[CH2]' + 'C' * (n - 1)
+    return None
+
+
 def get_smiles_from_symbol(symbol, mol, atom, bonds):
     """
     Convert symbol (abbrev. or condensed formula) to smiles
     If condensed formula, determine parsing direction and num. bonds on each side using coordinates
     """
-    if symbol in ABBREVIATIONS:
-        return ABBREVIATIONS[symbol].smiles
+    # the decoder occasionally emits unbalanced brackets, e.g. "[[Co]"
+    symbol = symbol.strip('[]')
+    smiles = _lookup_abbreviation(symbol, n_attach=len(bonds))
+    if smiles is not None:
+        return smiles
     if len(symbol) > 20:
+        return None
+    # Characters the tokenizer cannot explain would be silently dropped (e.g. "c-Pr" -> "Pr"); refuse instead.
+    if ''.join(FORMULA_REGEX.findall(symbol)) != symbol:
         return None
 
     total_bonds = int(sum([bond.GetBondTypeAsDouble() for bond in bonds]))
@@ -434,11 +490,27 @@ def _expand_functional_group(mol, mappings, debug=False):
                 if not (isinstance(symbol, str) and len(symbol) > 0):
                     continue
                 # rgroups do not need to be expanded
-                if symbol in RGROUP_SYMBOLS:
+                if is_rgroup(symbol):
                     continue
 
                 bonds = atom.GetBonds()
-                sub_smiles = get_smiles_from_symbol(symbol, mol_w, atom, bonds)
+                # read bond info before the bonds are removed below
+                adjacent_indices = [bond.GetOtherAtomIdx(i) for bond in bonds]
+                bond_orders = [int(bond.GetBondTypeAsDouble()) for bond in bonds]
+                # x-coordinates of the neighbours decide which side of an in-line group they attach to
+                if mol_w.GetNumConformers() > 0:
+                    conf = mol_w.GetConformer()
+                    neighbour_x = {idx: conf.GetAtomPosition(idx).x for idx in adjacent_indices}
+                else:
+                    neighbour_x = {idx: k for k, idx in enumerate(adjacent_indices)}
+
+                # ligands (CO, PPh3, MeCN ...) bonded only to metals are attached with dative bonds
+                is_ligand = symbol in LIGAND_SMILES and len(adjacent_indices) > 0 and \
+                    all(mol_w.GetAtomWithIdx(idx).GetSymbol() in METALS for idx in adjacent_indices)
+                if is_ligand:
+                    sub_smiles = LIGAND_SMILES[symbol]
+                else:
+                    sub_smiles = get_smiles_from_symbol(symbol, mol_w, atom, bonds)
 
                 # create mol object for abbreviation/condensed formula from its SMILES
                 mol_r = convert_smiles_to_mol(sub_smiles)
@@ -449,13 +521,12 @@ def _expand_functional_group(mol, mappings, debug=False):
                     continue
 
                 # remove bonds connected to abbreviation/condensed formula
-                adjacent_indices = [bond.GetOtherAtomIdx(i) for bond in bonds]
                 for adjacent_idx in adjacent_indices:
                     mol_w.RemoveBond(i, adjacent_idx)
 
                 adjacent_atoms = [mol_w.GetAtomWithIdx(adjacent_idx) for adjacent_idx in adjacent_indices]
-                for adjacent_atom, bond in zip(adjacent_atoms, bonds):
-                    adjacent_atom.SetNumRadicalElectrons(int(bond.GetBondTypeAsDouble()))
+                for adjacent_atom, bond_order in zip(adjacent_atoms, bond_orders):
+                    adjacent_atom.SetNumRadicalElectrons(bond_order)
 
                 # get indices of atoms of main body that connect to substituent
                 bonding_atoms_w = adjacent_indices
@@ -470,16 +541,36 @@ def _expand_functional_group(mol, mappings, debug=False):
 
                 # connect substituent to main body with bonds
                 mol_w = Chem.RWMol(combo)
-                # if len(bonding_atoms_r) == 1:  # substituent uses one atom to bond to main body
+                # A group with one attachment atom takes every bond of the label on that atom. A group with several
+                # attachment atoms (-NH-CO-, -Gly-) is read left to right: the leftmost neighbour goes to atom 0, the
+                # next one to the next attachment atom, any surplus neighbours to atom 0.
+                if len(bonding_atoms_r) > 1 and len(bonding_atoms_w) > 1:
+                    ordered = sorted(bonding_atoms_w, key=lambda idx: neighbour_x[idx])
+                    targets = {atm: bonding_atoms_r[min(k, len(bonding_atoms_r) - 1)] if k < len(bonding_atoms_r)
+                               else bonding_atoms_r[0] for k, atm in enumerate(ordered)}
+                else:
+                    targets = {atm: bonding_atoms_r[0] for atm in bonding_atoms_w}
                 for atm in bonding_atoms_w:
+                    if is_ligand:
+                        mol_w.AddBond(bonding_atoms_r[0], atm, order=Chem.BondType.DATIVE)
+                        continue
                     bond_order = mol_w.GetAtomWithIdx(atm).GetNumRadicalElectrons()
-                    mol_w.AddBond(atm, bonding_atoms_r[0], order=BOND_TYPES[bond_order])
+                    mol_w.AddBond(atm, targets[atm], order=BOND_TYPES[bond_order])
 
                 # reset radical electrons
                 for atm in bonding_atoms_w:
                     mol_w.GetAtomWithIdx(atm).SetNumRadicalElectrons(0)
                 for atm in bonding_atoms_r:
                     mol_w.GetAtomWithIdx(atm).SetNumRadicalElectrons(0)
+                # derive the H count of a heteroatom attachment atom from its final valence, so that the same group
+                # works as a terminal group and inside a ring (NMe -> NHMe vs. N-methyl, NBoc -> NHBoc vs. N-Boc).
+                # Carbon is excluded on purpose: a Me/Et label with too many bonds is a model error and should stay
+                # visibly invalid rather than silently become CH2.
+                for atm in bonding_atoms_r:
+                    attach_atom = mol_w.GetAtomWithIdx(atm)
+                    if bonding_atoms_w and not is_ligand and attach_atom.GetSymbol() in ORGANIC_SET - {'C'}:
+                        attach_atom.SetNumExplicitHs(0)
+                        attach_atom.SetNoImplicit(False)
                 atoms_to_remove.append(i)
 
         # Remove atom in the end, otherwise the id will change
@@ -487,11 +578,58 @@ def _expand_functional_group(mol, mappings, debug=False):
         atoms_to_remove.sort(reverse=True)
         for i in atoms_to_remove:
             mol_w.RemoveAtom(i)
+        mol_w.UpdatePropertyCache(strict=False)
         smiles = Chem.MolToSmiles(mol_w)
         mol = mol_w.GetMol()
     else:
         smiles = Chem.MolToSmiles(mol)
     return smiles, mol
+
+
+COORDINATING_ELEMENTS = {'N', 'O', 'P', 'S', 'As', 'Se'}
+
+
+def _explicit_valence(atom):
+    # dative bonds do not count for the donor atom
+    return sum(bond.GetBondTypeAsDouble() for bond in atom.GetBonds()
+               if bond.GetBondType() != Chem.BondType.DATIVE) + atom.GetNumExplicitHs()
+
+
+def _coordination_bonds_to_dative(mol):
+    """
+    Rewrite metal-ligand single bonds as dative bonds (ligand -> metal) when
+    - the drawing uses PubChem-style charge separation ([N+]-[Ni-2] -> N->Ni, charges cancel), or
+    - the neutral ligand atom would otherwise exceed its valence (pyridine n, amine N, phosphine P bonded to a metal).
+    Covalent metal-ligand bonds (M-C, M-Cl, M-O in alkoxides ...) are left untouched.
+    """
+    mol = Chem.RWMol(mol)
+    mol.UpdatePropertyCache(strict=False)
+    periodic_table = Chem.GetPeriodicTable()
+    # iterate over atom pairs: Bond objects are invalidated by RemoveBond/AddBond below
+    pairs = [(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) for bond in mol.GetBonds()]
+    for i, j in pairs:
+        bond = mol.GetBondBetweenAtoms(i, j)
+        if bond is None or bond.GetBondType() != Chem.BondType.SINGLE:
+            continue
+        a, b = mol.GetAtomWithIdx(i), mol.GetAtomWithIdx(j)
+        if (a.GetSymbol() in METALS) == (b.GetSymbol() in METALS):
+            continue
+        metal, donor = (a, b) if a.GetSymbol() in METALS else (b, a)
+        if donor.GetSymbol() not in COORDINATING_ELEMENTS:
+            continue
+        charge_separated = donor.GetFormalCharge() > 0 and metal.GetFormalCharge() < 0
+        allowed = periodic_table.GetValenceList(donor.GetAtomicNum())
+        over_valent = donor.GetFormalCharge() == 0 and _explicit_valence(donor) > max(allowed)
+        if not (charge_separated or over_valent):
+            continue
+        donor_idx, metal_idx = donor.GetIdx(), metal.GetIdx()
+        mol.RemoveBond(donor_idx, metal_idx)
+        mol.AddBond(donor_idx, metal_idx, Chem.BondType.DATIVE)
+        if charge_separated:
+            donor.SetFormalCharge(donor.GetFormalCharge() - 1)
+            metal.SetFormalCharge(metal.GetFormalCharge() + 1)
+        mol.UpdatePropertyCache(strict=False)
+    return mol.GetMol()
 
 
 def _convert_graph_to_smiles(coords, symbols, edges, image=None, debug=False):
@@ -502,14 +640,15 @@ def _convert_graph_to_smiles(coords, symbols, edges, image=None, debug=False):
         symbol = symbols[i]
         if symbol[0] == '[':
             symbol = symbol[1:-1]
-        if symbol in RGROUP_SYMBOLS:
-            atom = Chem.Atom("*")
-            if symbol[0] == 'R' and symbol[1:].isdigit():
-                atom.SetIsotope(int(symbol[1:]))
-            Chem.SetAtomAlias(atom, symbol)
-        elif symbol in ABBREVIATIONS:
+        if symbol in ABBREVIATIONS:
             atom = Chem.Atom("*")
             Chem.SetAtomAlias(atom, symbol)
+        elif is_rgroup(symbol):
+            atom = _rgroup_atom(symbol)
+            Chem.SetAtomAlias(atom, symbol)
+        elif symbol in ('D', 'T'):  # hydrogen isotopes are drawn as D / T, which RDKit does not read
+            atom = Chem.Atom(1)
+            atom.SetIsotope(2 if symbol == 'D' else 3)
         else:
             try:  # try to get SMILES of atom
                 atom = Chem.AtomFromSmiles(symbols[i])
@@ -555,6 +694,9 @@ def _convert_graph_to_smiles(coords, symbols, edges, image=None, debug=False):
         # TODO: make sure molblock has the abbreviation information
         pred_molblock = Chem.MolToMolBlock(mol)
         pred_smiles, mol = _expand_functional_group(mol, {}, debug)
+        if any(atom.GetSymbol() in METALS for atom in mol.GetAtoms()):
+            mol = _coordination_bonds_to_dative(mol)
+            pred_smiles = Chem.MolToSmiles(mol)
         success = True
     except Exception as e:
         if debug:
