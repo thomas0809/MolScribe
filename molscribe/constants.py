@@ -119,4 +119,4 @@ COLORS = {
 
 # tokens of condensed formula
 FORMULA_REGEX = re.compile(
-    '(' + '|'.join(list(ABBREVIATIONS.keys())) + '|R[0-9]*|[A-Z][a-z]+|[A-Z]|[0-9]+|\(|\))')
+    '(' + '|'.join(list(ABBREVIATIONS.keys())) + r'|R[0-9]*|[A-Z][a-z]+|[A-Z]|[0-9]+|\(|\))')

@@ -10,6 +10,7 @@ from .utils import FORMAT_INFO, to_device
 from .tokenizer import SOS_ID, EOS_ID, PAD_ID, MASK_ID
 from .inference import GreedySearch, BeamSearch
 from .transformer import TransformerDecoder, Embeddings
+from .transformer import swin_transformer
 
 
 class Encoder(nn.Module):
@@ -25,8 +26,12 @@ class Encoder(nn.Module):
             self.cnn.fc = nn.Identity()
         elif model_name.startswith('swin'):
             self.model_type = 'swin'
-            self.transformer = timm.create_model(model_name, pretrained=pretrained, pretrained_strict=False,
-                                                 use_checkpoint=args.use_checkpoint)
+            if model_name in ('swin_base', 'swin_large'):  # MolScribe's own Swin (molscribe/transformer/swin_transformer.py)
+                self.transformer = getattr(swin_transformer, model_name)(
+                    pretrained=pretrained, pretrained_strict=False, use_checkpoint=args.use_checkpoint)
+            else:  # timm's Swin ('*patch*' names): only the layer API of timm 0.5.x fits swin_forward below
+                self.transformer = timm.create_model(model_name, pretrained=pretrained, pretrained_strict=False,
+                                                     use_checkpoint=args.use_checkpoint)
             self.n_features = self.transformer.num_features
             self.transformer.head = nn.Identity()
         elif 'efficientnet' in model_name:
@@ -36,7 +41,7 @@ class Encoder(nn.Module):
             self.cnn.global_pool = nn.Identity()
             self.cnn.classifier = nn.Identity()
         else:
-            raise NotImplemented
+            raise NotImplementedError
 
     def swin_forward(self, transformer, x):
         x = transformer.patch_embed(x)
@@ -47,7 +52,7 @@ class Encoder(nn.Module):
         def layer_forward(layer, x, hiddens):
             for blk in layer.blocks:
                 if not torch.jit.is_scripting() and layer.use_checkpoint:
-                    x = torch.utils.checkpoint.checkpoint(blk, x)
+                    x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
                 else:
                     x = blk(x)
             H, W = layer.input_resolution
@@ -75,7 +80,7 @@ class Encoder(nn.Module):
             else:
                 features, hiddens = self.transformer(x)
         else:
-            raise NotImplemented
+            raise NotImplementedError
         return features, hiddens
 
 
@@ -335,7 +340,7 @@ class Decoder(nn.Module):
                     dec_out = results['chartok_coords'][2]
                     predictions = self.decoder['edges'](dec_out, indices=refs['atom_indices'][0])
                 else:
-                    raise NotImplemented
+                    raise NotImplementedError
                 targets = {'edges': refs['edges']}
                 if 'coords' in predictions:
                     targets['coords'] = refs['coords']
@@ -378,7 +383,7 @@ class Decoder(nn.Module):
                 elif 'chartok_coords' in results:
                     atom_format = 'chartok_coords'
                 else:
-                    raise NotImplemented
+                    raise NotImplementedError
                 dec_out = results[atom_format][3]  # batch x n_best x len x dim
                 for i in range(len(dec_out)):
                     hidden = dec_out[i][0].unsqueeze(0)  # 1 * len * dim

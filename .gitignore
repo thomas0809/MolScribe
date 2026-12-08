@@ -12,3 +12,6 @@ tmp/
 **/.DS_Store
 *.egg-info
 build/
+# regression run outputs (large)
+regression/results/
+regression_results/
