@@ -21,10 +21,8 @@ import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.models.helpers import build_model_with_cfg, overlay_external_default_cfg
-from timm.models.layers import Mlp, DropPath, to_2tuple, trunc_normal_
-from timm.models.registry import register_model
-from timm.models.vision_transformer import checkpoint_filter_fn, _init_vit_weights
+from timm.layers import Mlp, DropPath, to_2tuple, trunc_normal_, lecun_normal_
+from timm.models import register_model
 
 _logger = logging.getLogger(__name__)
 
@@ -146,7 +144,7 @@ class WindowAttention(nn.Module):
         # get pair-wise relative position index for each token inside the window
         coords_h = torch.arange(self.window_size[0])
         coords_w = torch.arange(self.window_size[1])
-        coords = torch.stack(torch.meshgrid([coords_h, coords_w]))  # 2, Wh, Ww
+        coords = torch.stack(torch.meshgrid([coords_h, coords_w], indexing='ij'))  # 2, Wh, Ww
         coords_flatten = torch.flatten(coords, 1)  # 2, Wh*Ww
         relative_coords = coords_flatten[:, :, None] - coords_flatten[:, None, :]  # 2, Wh*Ww, Wh*Ww
         relative_coords = relative_coords.permute(1, 2, 0).contiguous()  # Wh*Ww, Wh*Ww, 2
@@ -411,7 +409,7 @@ class BasicLayer(nn.Module):
     def forward(self, x, H, W, hiddens):
         for blk in self.blocks:
             if not torch.jit.is_scripting() and self.use_checkpoint:
-                x = checkpoint.checkpoint(blk, x, H, W)
+                x = checkpoint.checkpoint(blk, x, H, W, use_reentrant=False)
             else:
                 x = blk(x, H, W)
         hiddens.append(x)
@@ -581,28 +579,66 @@ class SwinTransformer(nn.Module):
     #     return x
 
 
-def _create_swin_transformer(variant, pretrained=False, default_cfg=None, **kwargs):
+def _init_vit_weights(module: nn.Module, name: str = '', head_bias: float = 0., jax_impl: bool = False):
+    """ViT weight init of timm 0.5.4 (timm.models.vision_transformer._init_vit_weights, Apache-2.0, Ross Wightman).
+    Renamed and changed in timm >= 0.6, so it is kept here to keep the init of a model trained from scratch unchanged."""
+    if isinstance(module, nn.Linear):
+        if name.startswith('head'):
+            nn.init.zeros_(module.weight)
+            nn.init.constant_(module.bias, head_bias)
+        elif name.startswith('pre_logits'):
+            lecun_normal_(module.weight)
+            nn.init.zeros_(module.bias)
+        else:
+            if jax_impl:
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    if 'mlp' in name:
+                        nn.init.normal_(module.bias, std=1e-6)
+                    else:
+                        nn.init.zeros_(module.bias)
+            else:
+                trunc_normal_(module.weight, std=.02)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+    elif jax_impl and isinstance(module, nn.Conv2d):
+        lecun_normal_(module.weight)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+    elif isinstance(module, (nn.LayerNorm, nn.GroupNorm, nn.BatchNorm2d)):
+        nn.init.zeros_(module.bias)
+        nn.init.ones_(module.weight)
+
+
+def _load_pretrained(model, default_cfg, strict=True):
+    """ImageNet weights of the original Swin release (same parameter layout as this module)."""
+    state_dict = torch.hub.load_state_dict_from_url(default_cfg['url'], map_location='cpu', progress=False)
+    if 'model' in state_dict:
+        state_dict = state_dict['model']
+    if model.num_classes != default_cfg['num_classes']:
+        state_dict.pop('head.weight', None)
+        state_dict.pop('head.bias', None)
+        strict = False
+    model.load_state_dict(state_dict, strict=strict)
+
+
+def _create_swin_transformer(variant, pretrained=False, default_cfg=None, pretrained_strict=True, **kwargs):
+    # Built directly (timm >= 0.9 dropped build_model_with_cfg's old signature and overlay_external_default_cfg).
     if default_cfg is None:
         default_cfg = deepcopy(default_cfgs[variant])
-    overlay_external_default_cfg(default_cfg, kwargs)
-    default_num_classes = default_cfg['num_classes']
-    default_img_size = default_cfg['input_size'][-2:]
-
-    num_classes = kwargs.pop('num_classes', default_num_classes)
-    img_size = kwargs.pop('img_size', default_img_size)
+    # timm.create_model of timm >= 0.9 passes these to every entrypoint
+    for key in ('pretrained_cfg', 'pretrained_cfg_overlay', 'cache_dir'):
+        kwargs.pop(key, None)
+    num_classes = kwargs.pop('num_classes', default_cfg['num_classes'])
+    img_size = kwargs.pop('img_size', default_cfg['input_size'][-2:])
     if kwargs.get('features_only', None):
         raise RuntimeError('features_only not implemented for Vision Transformer models.')
 
-    model = build_model_with_cfg(
-        SwinTransformer, variant, pretrained,
-        default_cfg=default_cfg,
-        img_size=img_size,
-        num_classes=num_classes,
-        pretrained_filter_fn=checkpoint_filter_fn,
-        **kwargs)
-
+    model = SwinTransformer(img_size=img_size, num_classes=num_classes, **kwargs)
+    model.default_cfg = default_cfg
+    if pretrained:
+        _load_pretrained(model, default_cfg, strict=pretrained_strict)
     return model
-
 
 
 @register_model

@@ -43,9 +43,12 @@ def get_transforms(input_size, augment=True, rotate=True, debug=False):
             # NormalizedGridDistortion(num_steps=10, distort_limit=0.3),
             A.CropAndPad(percent=[-0.01, 0.00], keep_size=False, p=0.5),
             PadWhite(pad_ratio=0.4, p=0.2),
-            A.Downscale(scale_min=0.2, scale_max=0.5, interpolation=3),
-            A.Blur(),
-            A.GaussNoise(),
+            # albumentations 2.x names of the 1.1.0 settings: interpolation=3 (INTER_AREA) for both steps, and
+            # GaussNoise's old default var_limit=(10, 50) in pixel units as std / 255 (the 2.x default is ~10x stronger)
+            A.Downscale(scale_range=(0.2, 0.5),
+                        interpolation_pair={'downscale': cv2.INTER_AREA, 'upscale': cv2.INTER_AREA}),
+            A.Blur(blur_limit=(3, 7)),
+            A.GaussNoise(std_range=(10 ** 0.5 / 255, 50 ** 0.5 / 255)),
             SaltAndPepperNoise(num_dots=20, p=0.5)
         ]
     trans_list.append(A.Resize(input_size, input_size))

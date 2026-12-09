@@ -1,14 +1,16 @@
-torch
+torch>=2.5.0
 torchvision
-numpy>=1.19.5,<2.0
-pandas>=1.2.4
+numpy>=1.26.4
+pandas>=2.2.3
 matplotlib>=3.5.3
-opencv-python==4.5.5.64
-transformers>=4.5.1
-huggingface-hub>=0.11.0
+# < 5: OpenCV 5.1 preprocessing moves atom coordinates
+# 4.x gives byte-identical output. The headless build is pulled in by albumentations: keep both on the same 4.x.
+opencv-python>=4.10.0.84,<5
+opencv-python-headless>=4.10.0.84,<5
 tensorboardX
 SmilesPE==0.0.3
-OpenNMT-py==2.2.0
-rdkit>=2022.3.3
-albumentations @ git+https://github.com/albumentations-team/albumentations@37e714fd2e326f6f88778e425f98c2de8c8d5372
-timm @ git+https://github.com/rwightman/pytorch-image-models.git@54a6cca27a9a3e092a07457f5d56709da56e3cf5
+rdkit==2026.3.5
+albumentations>=2.0.8,<3
+timm>=1.0,<2
+# OpenNMT-py: the few modules MolScribe uses are in molscribe/transformer/onmt_modules.py (no release installs on
+# Python 3.13). transformers: never imported by MolScribe (the old cap only existed because of timm 0.5.x).
